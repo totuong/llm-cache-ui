@@ -8,6 +8,12 @@ const props = defineProps<{
 }>()
 
 const scrollContainer = ref<HTMLDivElement | null>(null)
+let following = true
+
+function updateFollowing() {
+  const container = scrollContainer.value
+  if (container) following = container.scrollHeight - container.scrollTop - container.clientHeight < 120
+}
 
 function scrollToBottom() {
   if (scrollContainer.value) {
@@ -15,14 +21,16 @@ function scrollToBottom() {
   }
 }
 
-// Watch messages and scroll to bottom
 watch(
-  () => props.messages,
+  () => {
+    const last = props.messages.at(-1)
+    return [props.messages.length, last?.content, last?.turnState]
+  },
   async () => {
+    if (!following) return
     await nextTick()
     scrollToBottom()
   },
-  { deep: true }
 )
 
 // Scroll to bottom on mount
@@ -34,7 +42,8 @@ onMounted(() => {
 <template>
   <div 
     ref="scrollContainer"
-    class="flex-1 overflow-y-auto overflow-x-hidden flex flex-col scroll-smooth py-3 px-2 md:px-4"
+    class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col py-3 md:px-4"
+    @scroll.passive="updateFollowing"
   >
     <div v-if="props.messages.length === 0" class="flex-1 flex flex-col">
       <!-- Slot for welcome screen -->

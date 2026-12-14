@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type { Message } from '../stores/chat'
 import { useAuthStore } from '../stores/auth'
 import { useLangStore } from '../stores/lang'
 import { useChatStore } from '../stores/chat'
 import { formatKvCache } from '../utils/formatters'
+import { errorText } from '../utils/observability'
+import ExecutionPipeline from './ExecutionPipeline.vue'
 
 // Lucide Icons
 import {
@@ -20,6 +22,7 @@ import {
   Info,
   Terminal,
   Sparkles,
+  GitBranch,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -30,6 +33,62 @@ const authStore = useAuthStore()
 const langStore = useLangStore()
 const chatStore = useChatStore()
 const copied = ref(false)
+const traceLoading = ref(false)
+const traceError = ref('')
+const openHistoricalSteps = ref(false)
+const pipelineRegion = ref<HTMLElement | null>(null)
+const mayReadTrace = computed(() => authStore.isLoggedIn
+  && (props.message.ownerId === undefined || props.message.ownerId === authStore.userId && props.message.ownerId !== null))
+const visibleTrace = computed(() => {
+  const message = props.message
+  if (message.ownerId != null && !mayReadTrace.value) return undefined
+  return message.turnState !== 'streaming' ? message.trace : undefined
+})
+const mayExport = computed(() => mayReadTrace.value && !!visibleTrace.value?.traceCompleteness?.chatTerminal
+  && !!(props.message.traceSaved || props.message.traceFetched))
+const benchmarkLink = computed(() => {
+  const trace = visibleTrace.value
+  if (!mayReadTrace.value || !trace) return undefined
+  if (!trace.benchmarkGroupId) return { name: 'benchmark', query: { create: '1' } as Record<string, string> }
+  if (!trace.traceId || !mayExport.value || trace.executionStatus !== 'COMPLETED') return undefined
+  return { name: 'benchmark', query: { groupId: trace.benchmarkGroupId, traceId: trace.traceId } }
+})
+const turnNotice = computed(() => {
+  if (props.message.turnState === 'disconnected') return 'Mất kết nối'
+  if (props.message.turnState === 'stopped') return 'Đã dừng'
+  if (props.message.turnState === 'failed' || props.message.isError) return 'Lượt chat gặp lỗi'
+  return ''
+})
+const loadingAnswer = computed(() => !props.message.content
+  && (props.message.turnState === 'streaming' || !props.message.turnState && !props.message.isError && !props.message.traceId))
+
+watch(() => authStore.token, () => {
+  traceError.value = ''
+  openHistoricalSteps.value = false
+})
+
+async function loadTrace() {
+  if (traceLoading.value) return
+  if (!mayReadTrace.value) {
+    authStore.isAuthModalOpen = true
+    return
+  }
+  traceLoading.value = true
+  traceError.value = ''
+  const token = authStore.token
+  try {
+    await chatStore.loadMessageTrace(props.message)
+    if (authStore.token === token) {
+      openHistoricalSteps.value = true
+      await nextTick()
+      pipelineRegion.value?.focus()
+    }
+  } catch (error) {
+    if (authStore.token === token) traceError.value = errorText(error)
+  } finally {
+    traceLoading.value = false
+  }
+}
 
 const userInitials = computed(() => {
   if (authStore.isLoggedIn && authStore.profile) {
@@ -60,7 +119,7 @@ const formattedContent = computed(() => {
         </span>
         <span>${langStore.locale === 'vi' ? 'Mã nguồn mẫu' : 'Sample code'}</span>
       </div>
-      <pre class="p-3 overflow-x-auto text-left leading-relaxed"><code>${code.trim()}</code></pre>
+      <pre class="p-3 overflow-x-auto text-left leading-relaxed"><code>${code}</code></pre>
     </div>`
   })
 
@@ -119,7 +178,7 @@ const formattedContent = computed(() => {
     }
 
     if (!line.trim().startsWith('<li') && !line.trim().startsWith('<ul') && !line.trim().startsWith('<ol') && !line.trim().startsWith('<div') && !line.trim().startsWith('<pre') && !line.trim().startsWith('<code') && !line.trim().startsWith('<h')) {
-      return suffix + `<p class="leading-relaxed my-1 text-tx-p text-xs text-left">${line}</p>`
+      return suffix + `<p class="leading-relaxed my-1 text-tx-p text-sm text-left whitespace-pre-wrap">${line}</p>`
     }
 
     return suffix + line
@@ -141,14 +200,14 @@ function copyText() {
   }, 2500)
 }
 
-function handleRetry() {
-  chatStore.retryMessage(props.message.id)
+function handleRetry(plain = false) {
+  chatStore.retryMessage(props.message.id, plain)
 }
 </script>
 
 <template>
   <div 
-    class="py-2.5 px-4 md:px-8 w-full flex transition-all group select-text"
+    class="py-2.5 px-3 md:px-6 w-full flex transition-all group select-text"
     :class="props.message.sender === 'user' ? 'justify-end' : 'justify-start'"
   >
     <!-- USER MESSAGE BUBBLE -->
@@ -175,10 +234,10 @@ function handleRetry() {
     <!-- BOT ASSISTANT MESSAGE BUBBLE -->
     <div 
       v-else 
-      class="flex items-start gap-3 max-w-[95%] md:max-w-[85%] w-full"
+      class="flex items-start gap-2.5 sm:gap-3 w-full"
     >
       <!-- Bot Emblem Avatar -->
-      <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-hust-red to-hust-red-dark border border-hust-red/40 text-white flex items-center justify-center font-black text-[10px] shadow-sm shrink-0 select-none mt-0.5">
+      <div class="hidden sm:flex w-8 h-8 rounded-xl bg-gradient-to-br from-hust-red to-hust-red-dark border border-hust-red/40 text-white items-center justify-center font-black text-[10px] shadow-sm shrink-0 select-none mt-0.5">
         HUST
       </div>
 
@@ -196,48 +255,67 @@ function handleRetry() {
         </div>
 
         <!-- Loading Shimmer State -->
-        <div v-if="!props.message.content && !props.message.isError" class="w-full flex flex-col gap-2 py-2 text-left">
+        <div v-if="loadingAnswer" role="status" aria-label="Đang chờ phản hồi" class="w-full flex flex-col gap-2 py-2 text-left">
           <div class="h-3 bg-border-s rounded-lg animate-shimmer w-3/4"></div>
           <div class="h-3 bg-border-s rounded-lg animate-shimmer w-1/2"></div>
           <div class="h-3 bg-border-s rounded-lg animate-shimmer w-5/6"></div>
         </div>
 
-        <!-- Error State with Reload / Retry Button -->
+        <!-- Preserve received content after cancellation and failures. -->
         <div
-          v-else-if="props.message.isError"
-          class="w-full bg-rose-500/10 border border-rose-500/30 rounded-2xl p-4 text-xs space-y-2.5 text-left shadow-xs"
+          v-if="props.message.content"
+          v-html="formattedContent"
+          class="w-full text-tx-p leading-relaxed wrap-anywhere glass-panel rounded-2xl rounded-tl-xs p-4"
+        ></div>
+        <div
+          v-if="turnNotice"
+          class="observability obs-panel w-full p-3 mt-2 text-sm space-y-2"
         >
-          <div class="flex items-start gap-2.5 text-rose-400">
-            <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+          <div class="flex items-start gap-2" role="status">
+            <AlertCircle class="size-4 shrink-0 mt-0.5 obs-warn" aria-hidden="true" />
             <div>
-              <p class="font-bold text-rose-400">Lỗi phản hồi từ máy chủ</p>
-              <p class="text-[11px] text-tx-s mt-0.5 leading-relaxed font-mono">
-                {{ props.message.errorMessage || 'Không thể tạo phản hồi từ mô hình LLM. Vui lòng kiểm tra lại.' }}
+              <p class="font-semibold">{{ turnNotice }}</p>
+              <p v-if="props.message.errorMessage && props.message.turnState !== 'disconnected'" class="text-xs text-tx-s mt-0.5 wrap-anywhere">
+                {{ props.message.errorMessage }}
               </p>
             </div>
           </div>
-          <div class="flex items-center gap-2 pt-1 border-t border-rose-500/20">
-            <button
-              class="bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 text-[11px] px-3.5 py-1.5 rounded-xl font-bold transition-all cursor-pointer flex items-center gap-1.5 shadow-xs"
-              :disabled="chatStore.isTyping"
-              @click="handleRetry"
-            >
-              <RefreshCw class="w-3.5 h-3.5" :class="{ 'animate-spin': chatStore.isTyping }" />
-              <span>Thử lại (Load lại)</span>
+          <div v-if="props.message.request" class="flex flex-wrap gap-2">
+            <button class="obs-button" type="button" :disabled="chatStore.isTyping" @click="handleRetry()">
+              <RefreshCw aria-hidden="true" /> Gửi lại
+            </button>
+            <button v-if="props.message.canSendPlain" class="obs-button" type="button" :disabled="chatStore.isTyping" @click="handleRetry(true)">
+              Gửi lại bằng Chat thường
             </button>
           </div>
         </div>
 
-        <!-- Render Assistant Content -->
-        <div 
-          v-else 
-          v-html="formattedContent" 
-          class="w-full text-tx-p text-xs leading-relaxed break-words glass-panel rounded-2xl rounded-tl-xs p-4 shadow-xs"
-        ></div>
+        <div v-if="visibleTrace" ref="pipelineRegion" class="observability mt-3 w-full" tabindex="-1" aria-label="Chi tiết thực thi">
+          <ExecutionPipeline
+            :key="(visibleTrace.traceId ?? props.message.id) + (openHistoricalSteps ? '-details' : '')"
+            :trace="visibleTrace"
+            :can-export="mayExport"
+            :benchmark-href="benchmarkLink"
+            :unconfirmed="props.message.persistenceUnconfirmed"
+            :show-initially="openHistoricalSteps"
+          >
+            <template #actions>
+              <button v-if="mayReadTrace && props.message.traceId && !props.message.traceSaved" class="obs-button" type="button" :disabled="traceLoading" @click="loadTrace">
+                <RefreshCw aria-hidden="true" /> {{ traceLoading ? 'Đang tải trace' : 'Làm mới trace' }}
+              </button>
+            </template>
+          </ExecutionPipeline>
+        </div>
+        <div v-else-if="props.message.traceId && props.message.turnState !== 'streaming'" class="observability mt-2">
+          <button v-if="mayReadTrace || !authStore.isLoggedIn && props.message.ownerId !== null" class="obs-button" type="button" :disabled="traceLoading" @click="loadTrace">
+            <GitBranch aria-hidden="true" /> {{ traceLoading ? 'Đang tải trace' : mayReadTrace ? 'Xem các bước' : 'Đăng nhập để xem trace' }}
+          </button>
+        </div>
+        <p v-if="traceError" class="observability obs-error mt-2 text-sm" role="alert">{{ traceError }}</p>
 
         <!-- LMCache & vLLM Performance Badges -->
         <div 
-          v-if="props.message.cacheStatus" 
+          v-if="props.message.cacheStatus && !props.message.traceId"
           class="mt-2.5 pt-1.5 w-full flex flex-wrap gap-2 items-center select-none text-left"
         >
           <!-- CACHE HIT BADGE -->
@@ -245,7 +323,7 @@ function handleRetry() {
             <div class="flex items-center gap-1.5 bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 rounded-lg px-2.5 py-1 text-[10px] font-extrabold shadow-xs">
               <Zap class="w-3.5 h-3.5 text-hust-gold animate-pulse" />
               <span>PREFIX CACHE HIT</span>
-              <span v-if="props.message.cacheStatus.cacheHitRatioPercentage !== undefined" class="font-mono ml-0.5">
+              <span v-if="props.message.cacheStatus.cacheHitRatioPercentage != null" class="font-mono ml-0.5">
                 ({{ props.message.cacheStatus.cacheHitRatioPercentage.toFixed(1) }}%)
               </span>
             </div>
@@ -288,7 +366,7 @@ function handleRetry() {
         <!-- Copy & Action Bar (Visible on mobile, hover on desktop) -->
         <div 
           v-if="props.message.content" 
-          class="mt-1.5 flex items-center gap-2 select-none opacity-80 md:opacity-0 md:group-hover:opacity-100 transition-opacity"
+          class="mt-1.5 flex items-center gap-2 select-none opacity-80 md:opacity-0 md:group-hover:opacity-100 focus-within:opacity-100 transition-opacity"
         >
           <button 
             class="text-tx-s hover:text-tx-p px-2 py-1 rounded-md hover:bg-bg-btn-hover transition-colors flex items-center gap-1 text-[10px] cursor-pointer font-medium"
@@ -300,10 +378,11 @@ function handleRetry() {
           </button>
 
           <button 
+            v-if="!turnNotice && (!props.message.turnState || props.message.turnState === 'completed')"
             class="text-tx-s hover:text-hust-gold px-2 py-1 rounded-md hover:bg-bg-btn-hover transition-colors flex items-center gap-1 text-[10px] cursor-pointer font-medium disabled:opacity-50"
             v-tooltip.bottom="'Tạo lại phản hồi này'"
             :disabled="chatStore.isTyping"
-            @click="handleRetry"
+            @click="handleRetry()"
           >
             <RefreshCw class="w-3 h-3" :class="{ 'animate-spin': chatStore.isTyping }" />
             <span>{{ langStore.locale === 'vi' ? 'Tạo lại' : 'Retry' }}</span>

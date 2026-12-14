@@ -1,15 +1,19 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { useCacheStore } from './cache'
 import { useAuthStore } from './auth'
 import {
   checkBackendHealth,
-  streamChatRequest,
   sendChatRequest,
   fetchChatHistory,
   fetchMyChatHistory,
+  streamChatRequest,
+  fetchTrace,
+  ApiError,
 } from '../services/apiService'
 import type { VllmMetricsDTO, UsageInfo, ChatHistory } from '../types/api'
+import type { ChatRequest } from '../types/api'
+import type { BenchmarkGroup, InferenceTrace, TraceEvent } from '../types/observability'
 
 export interface Message {
   id: string
@@ -18,6 +22,15 @@ export interface Message {
   timestamp: string
   isError?: boolean
   errorMessage?: string
+  traceId?: string
+  trace?: Partial<InferenceTrace>
+  traceSaved?: boolean
+  traceFetched?: boolean
+  persistenceUnconfirmed?: boolean
+  turnState?: 'streaming' | 'completed' | 'failed' | 'stopped' | 'disconnected'
+  request?: ChatRequest
+  canSendPlain?: boolean
+  ownerId?: number | null
   cacheStatus: {
     hit: boolean
     similarity?: number
@@ -36,6 +49,8 @@ export interface ChatSession {
   messages: Message[]
   modelId: string
   createdAt: string
+  backendSessionId?: string
+  benchmarkGroup?: BenchmarkGroup
 }
 
 export interface LLMModel {
@@ -46,8 +61,13 @@ export interface LLMModel {
   icon: string
 }
 
+function localId() {
+  return crypto.getRandomValues(new Uint32Array(4)).join('-')
+}
+
 export const useChatStore = defineStore('chat', () => {
   const cacheStore = useCacheStore()
+  const authStore = useAuthStore()
 
   // Connection & API state
   const isBackendLive = ref<boolean>(false)
@@ -69,6 +89,8 @@ export const useChatStore = defineStore('chat', () => {
   const sessions = ref<ChatSession[]>([])
   const activeSessionId = ref<string | null>(null)
   const isTyping = ref<boolean>(false)
+  let activeTurn: { sessionId: string; controller: AbortController } | undefined
+  const canStop = computed(() => isTyping.value && activeTurn?.sessionId === activeSessionId.value)
   const searchFilter = ref<string>('')
 
   // Recommended prompt cards for HUST students
@@ -106,25 +128,29 @@ export const useChatStore = defineStore('chat', () => {
   })
 
   function saveToStorage() {
-    localStorage.setItem(
-      'hust_chats_history',
-      JSON.stringify({
-        sessions: sessions.value,
+    try {
+      localStorage.setItem('hust_chats_history', JSON.stringify({
+        sessions: sessions.value.map(session => ({
+          ...session,
+          messages: session.messages.map(message => ({ ...message, trace: undefined, traceFetched: undefined })),
+        })),
         activeSessionId: activeSessionId.value,
         selectedModelId: selectedModelId.value,
         apiMode: apiMode.value,
-      })
-    )
+      }))
+    } catch (error) {
+      console.warn('Không thể lưu lịch sử Chat trên thiết bị.', error)
+    }
   }
 
-  function createNewSession() {
+  function createNewSession(benchmarkGroup?: BenchmarkGroup) {
     // 1. If active session is already empty, just keep active session
-    if (activeSession.value && activeSession.value.messages.length === 0) {
+    if (!benchmarkGroup && activeSession.value && !activeSession.value.benchmarkGroup && activeSession.value.messages.length === 0) {
       return activeSession.value
     }
 
     // 2. If any existing session is empty, switch to that empty session
-    const existingEmpty = sessions.value.find(s => s.messages.length === 0)
+    const existingEmpty = !benchmarkGroup && sessions.value.find(s => !s.benchmarkGroup && s.messages.length === 0)
     if (existingEmpty) {
       activeSessionId.value = existingEmpty.id
       saveToStorage()
@@ -132,13 +158,14 @@ export const useChatStore = defineStore('chat', () => {
     }
 
     // 3. Otherwise, create a new session
-    const newId = 'session_' + Date.now().toString(36)
+    const newId = 'session_' + localId()
     const newSess: ChatSession = {
       id: newId,
-      title: 'Đoạn chat mới',
+      title: benchmarkGroup ? 'Chat benchmark' : 'Đoạn chat mới',
       messages: [],
-      modelId: selectedModelId.value,
+      modelId: benchmarkGroup?.model ?? selectedModelId.value,
       createdAt: new Date().toISOString(),
+      benchmarkGroup,
     }
     sessions.value.unshift(newSess)
     activeSessionId.value = newId
@@ -161,16 +188,19 @@ export const useChatStore = defineStore('chat', () => {
 
       // Sanitize all legacy sessions that may have 'hust-gpt-4o'
       sessions.value.forEach(s => {
-        if (!s.modelId || !s.modelId.includes('Qwen')) {
+        if (!s.benchmarkGroup && (!s.modelId || !s.modelId.includes('Qwen'))) {
           s.modelId = validModel
         }
+        s.messages.forEach(message => {
+          if (message.turnState === 'streaming') message.turnState = 'disconnected'
+        })
       })
       apiMode.value = 'live'
 
       // Clean up multiple empty sessions from legacy state
       let emptyCount = 0
       sessions.value = sessions.value.filter(s => {
-        if (s.messages.length === 0) {
+        if (!s.benchmarkGroup && s.messages.length === 0) {
           emptyCount++
           return emptyCount === 1 // keep only 1 empty session max
         }
@@ -183,6 +213,9 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   // If no sessions, create one default
+  if (!activeSession.value && sessions.value[0]) {
+    activeSessionId.value = sessions.value[0].id
+  }
   if (sessions.value.length === 0) {
     createNewSession()
   }
@@ -201,8 +234,7 @@ export const useChatStore = defineStore('chat', () => {
     activeSessionId.value = id
     const sess = sessions.value.find(s => s.id === id)
     if (sess) {
-      selectedModelId.value = (sess.modelId && sess.modelId.includes('Qwen')) ? sess.modelId : 'Qwen/Qwen2.5-1.5B-Instruct'
-      sess.modelId = selectedModelId.value
+      if (!sess.benchmarkGroup) selectedModelId.value = sess.modelId
     }
     saveToStorage()
   }
@@ -235,13 +267,16 @@ export const useChatStore = defineStore('chat', () => {
   async function syncHistoryFromBackend(): Promise<number> {
     isSyncingHistory.value = true
     try {
-      const authStore = useAuthStore()
+      const ownerId = authStore.userId
+      const token = authStore.token
+      const previousSessionId = activeSessionId.value
       const histories: ChatHistory[] = authStore.isLoggedIn
         ? await fetchMyChatHistory()
         : await fetchChatHistory(50)
 
+      if (authStore.token !== token) return 0
       if (histories && histories.length > 0) {
-        const dbSessionId = 'session_postgres_history'
+        const dbSessionId = ownerId == null ? 'session_postgres_history' : 'session_postgres_history_' + ownerId
         let dbSess = sessions.value.find(s => s.id === dbSessionId)
 
         // API returns createdAt DESC; reverse to order chronologically in conversation
@@ -259,11 +294,13 @@ export const useChatStore = defineStore('chat', () => {
             id: `msg_pg_${h.id}_a`,
             sender: 'assistant',
             content: h.response,
+            traceId: h.traceId ?? undefined,
+            ownerId,
             timestamp: h.createdAt || new Date().toISOString(),
             cacheStatus: {
               hit: (h.cacheHitRatioPercentage || 0) > 50 || (h.cachedTokens || 0) > 0,
-              latency: parseFloat(((h.executionTimeMs || 300) / 1000).toFixed(2)),
-              tokens: h.totalTokens || 100,
+              latency: (h.executionTimeMs ?? 0) / 1000,
+              tokens: h.totalTokens ?? 0,
               executionTimeMs: h.executionTimeMs,
               cacheHitRatioPercentage: h.cacheHitRatioPercentage,
               usage: {
@@ -295,7 +332,8 @@ export const useChatStore = defineStore('chat', () => {
           dbSess.messages = mappedMessages
         }
 
-        activeSessionId.value = dbSessionId
+        if (activeSessionId.value === previousSessionId && !activeSession.value?.benchmarkGroup
+          && !activeSession.value?.messages.length) activeSessionId.value = dbSessionId
         saveToStorage()
         return histories.length
       }
@@ -336,270 +374,255 @@ export const useChatStore = defineStore('chat', () => {
     return `Cảm ơn bạn đã gửi câu hỏi tới **LLM-HUST Assistant** (mô hình ${modelName}).\n\nPhản hồi tự động cho prompt:\n> "${prompt}"\n\nHệ thống đã tiếp nhận dữ liệu và sẵn sàng kết nối trực tiếp với backend Spring Boot (LMCache + vLLM Engine) qua cổng \`http://localhost:8080/api/v1\`. Mọi câu hỏi và câu trả lời trong phiên giao tiếp sẽ được tự động lưu vào PostgreSQL database (\`chat_history\`) và tính toán các chỉ số Prefix Cache Hit Ratio theo thời gian thực.`
   }
 
-  async function sendMessage(content: string) {
-    if (!content.trim() || isTyping.value || !activeSession.value) return
-
-    const authStore = useAuthStore()
-    const currentSession = activeSession.value
-    const userPrompt = content.trim()
-
-    // 1. Check Authentication
+  function startBenchmarkChat(group: BenchmarkGroup) {
     if (!authStore.isLoggedIn) {
       authStore.isAuthModalOpen = true
-      const authRequiredMsg: Message = {
-        id: 'msg_' + Date.now().toString(36) + '_a',
-        sender: 'assistant',
-        content: '',
-        isError: true,
-        errorMessage: 'Vui lòng đăng nhập tài khoản để gửi tin nhắn đến hệ thống LLM.',
-        timestamp: new Date().toISOString(),
-        cacheStatus: null,
+      return
+    }
+    const existing = sessions.value.find(session => session.benchmarkGroup?.groupId === group.groupId)
+    if (existing) selectSession(existing.id)
+    else createNewSession(group)
+  }
+
+  function stopMessage() {
+    if (activeTurn?.sessionId === activeSessionId.value) activeTurn?.controller.abort()
+  }
+
+  watch(() => authStore.token, () => activeTurn?.controller.abort())
+
+  function applyTrace(message: Message, trace: InferenceTrace, persisted = false) {
+    if (trace.traceId !== message.traceId) return
+    if (message.trace?.traceCompleteness?.chatTerminal && !trace.traceCompleteness.chatTerminal) return
+
+    message.trace = trace
+    if (persisted) message.persistenceUnconfirmed = false
+    message.traceSaved = persisted || message.traceSaved
+
+    switch (trace.executionStatus) {
+      case 'COMPLETED':
+        message.turnState = 'completed'
+        message.errorMessage = undefined
+        break
+      case 'FAILED':
+        message.turnState = 'failed'
+        message.errorMessage ??= trace.traceCompleteness.errorCode ?? 'Lượt chạy đã thất bại.'
+        break
+      case 'CANCELLED':
+        message.turnState = 'stopped'
+        message.errorMessage = undefined
+        break
+    }
+  }
+
+  async function loadMessageTrace(message: Message, recover = false) {
+    const traceId = message.traceId
+    const token = authStore.token
+    if (!traceId || !token || (message.ownerId != null && message.ownerId !== authStore.userId)) return
+
+    const attempts = recover ? 3 : 1
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (authStore.token !== token || message.traceId !== traceId) return
+      try {
+        const trace = await fetchTrace(traceId, AbortSignal.timeout(5000))
+        if (authStore.token !== token || message.traceId !== traceId) return
+        if (message.traceSaved && message.trace?.traceCompleteness?.chatTerminal) return
+        applyTrace(message, trace)
+        message.traceFetched = true
+        saveToStorage()
+        if (trace.traceCompleteness.chatTerminal && !trace.traceCompleteness.systemSnapshotsPending) return
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 404) || attempt === attempts - 1) throw error
       }
-      currentSession.messages.push(authRequiredMsg)
-      saveToStorage()
+      if (attempt < attempts - 1) await new Promise(resolve => setTimeout(resolve, 350 * (attempt + 1)))
+    }
+  }
+
+  async function sendMessage(content: string, plain = false, previousRequest?: ChatRequest) {
+    const currentSession = activeSession.value
+    const prompt = content.trim()
+    if (!currentSession || !prompt || isTyping.value) return
+    const session = currentSession
+
+    const group = session.benchmarkGroup
+    const groupId = plain ? undefined : (previousRequest?.benchmarkGroupId ?? group?.groupId)
+    if (groupId && !authStore.isLoggedIn) {
+      authStore.isAuthModalOpen = true
       return
     }
 
-    // 2. Create User Message
-    const userMsg: Message = {
-      id: 'msg_' + Date.now().toString(36) + '_u',
-      sender: 'user',
-      content: userPrompt,
-      timestamp: new Date().toISOString(),
-      cacheStatus: null,
+    const token = authStore.token
+    const request: ChatRequest = {
+      prompt,
+      model: previousRequest?.model ?? group?.model,
+      maxTokens: previousRequest?.maxTokens ?? group?.outputTokens,
+      benchmarkGroupId: groupId,
+      sessionId: session.backendSessionId,
+    }
+    const timestamp = new Date().toISOString()
+    const messageId = localId()
+    session.messages.push({
+      id: messageId + '_u', sender: 'user', content: prompt, timestamp, cacheStatus: null,
+    })
+    if (session.messages.length === 1) {
+      session.title = prompt.length > 38 ? prompt.slice(0, 38) + '…' : prompt
+    }
+    const message = ref<Message>({
+      id: messageId + '_a', sender: 'assistant', content: '', timestamp, cacheStatus: null,
+      request, turnState: 'streaming', ownerId: authStore.userId,
+    }).value
+    session.messages.push(message)
+
+    const turn = { sessionId: session.id, controller: new AbortController() }
+    activeTurn = turn
+    isTyping.value = true
+    const { signal } = turn.controller
+    const eventIds = new Set<string>()
+    let sequence = 0
+    let requestId: string | undefined
+
+    function releaseComposer() {
+      if (activeTurn !== turn) return
+      activeTurn = undefined
+      isTyping.value = false
     }
 
-    currentSession.messages.push(userMsg)
+    function finishResponse() {
+      releaseComposer()
+      saveToStorage()
+      void cacheStore.refreshBackendMetrics()
+    }
 
-    // Automatically rename title if first message
-    if (currentSession.messages.length === 1 || currentSession.title === 'Đoạn chat mới') {
-      currentSession.title = userPrompt.length > 25 ? userPrompt.substring(0, 25) + '...' : userPrompt
+    function onEvent(event: TraceEvent) {
+      if (signal.aborted || authStore.token !== token || eventIds.has(event.eventId)
+        || event.sequence <= sequence) return
+      if (message.traceId) {
+        if (event.traceId !== message.traceId || event.requestId !== requestId) return
+      } else if (event.eventType !== 'REQUEST_STARTED') {
+        return
+      }
+      eventIds.add(event.eventId)
+      sequence = event.sequence
+
+      switch (event.eventType) {
+        case 'REQUEST_STARTED':
+          message.traceId = event.traceId
+          requestId = event.requestId
+          session.backendSessionId = event.data.sessionId
+          message.trace = { ...event.data, traceId: event.traceId, requestId, benchmarkGroupId: groupId }
+          saveToStorage()
+          break
+        case 'TOKEN_GENERATED':
+          message.content += event.data.response
+          break
+        case 'STAGE_STARTED':
+        case 'STAGE_UPDATED':
+        case 'STAGE_COMPLETED': {
+          const stages = message.trace?.executionStages ?? []
+          const index = stages.findIndex(stage => stage.stageId === event.data.stageId)
+          if (index === -1) stages.push(event.data)
+          else stages[index] = { ...stages[index], ...event.data }
+          message.trace = { ...message.trace, executionStages: stages }
+          break
+        }
+        case 'CACHE_INFORMATION':
+          message.trace = { ...message.trace, cacheInformation: event.data }
+          break
+        case 'METRICS_UPDATED':
+          message.trace = { ...message.trace, performanceMetrics: event.data }
+          break
+        case 'REQUEST_COMPLETED':
+          applyTrace(message, event.data)
+          finishResponse()
+          break
+        case 'REQUEST_FAILED':
+          message.turnState = 'failed'
+          message.errorMessage = event.data.message || 'Lượt chạy đã thất bại.'
+          finishResponse()
+          break
+        case 'TRACE_UPDATED':
+          if (event.data.code === 'TRACE_PERSISTENCE_UNCONFIRMED') {
+            message.persistenceUnconfirmed = true
+          } else {
+            const { systemMetricsSnapshots, traceCompleteness } = event.data
+            message.trace = {
+              ...message.trace,
+              systemMetricsSnapshots: systemMetricsSnapshots ?? message.trace?.systemMetricsSnapshots,
+              traceCompleteness: traceCompleteness && message.trace?.traceCompleteness
+                ? { ...message.trace.traceCompleteness, ...traceCompleteness }
+                : traceCompleteness ?? message.trace?.traceCompleteness,
+            }
+          }
+          break
+        case 'TRACE_COMPLETED':
+          applyTrace(message, event.data, true)
+          finishResponse()
+          break
+      }
     }
 
     saveToStorage()
-    isTyping.value = true
-
-    // Setup Assistant Message Placeholder
-    const assistantMsgId = 'msg_' + Date.now().toString(36) + '_a'
-    const assistantMsg: Message = {
-      id: assistantMsgId,
-      sender: 'assistant',
-      content: '',
-      timestamp: new Date().toISOString(),
-      cacheStatus: null,
-    }
-    currentSession.messages.push(assistantMsg)
-
-    // Directly call Spring Boot Chat API (/api/v1/chat or /api/v1/chat/stream)
-    const startTime = Date.now()
-    const validModel = (selectedModelId.value && selectedModelId.value.includes('Qwen'))
-      ? selectedModelId.value
-      : 'Qwen/Qwen2.5-1.5B-Instruct'
-    selectedModelId.value = validModel
-
     try {
-      let hasStreamed = false
-
-      await streamChatRequest(
-        {
-          prompt: userPrompt,
-          model: validModel,
-        },
-        (chunkText) => {
-          hasStreamed = true
-          isBackendLive.value = true
-          const msgIndex = currentSession.messages.findIndex(m => m.id === assistantMsgId)
-          if (msgIndex !== -1 && currentSession.messages[msgIndex]) {
-            currentSession.messages[msgIndex].content += chunkText
-          }
-        },
-        (finalMetadata) => {
-          isBackendLive.value = true
-          isTyping.value = false
-          const msgIndex = currentSession.messages.findIndex(m => m.id === assistantMsgId)
-          const targetMsg = msgIndex !== -1 ? currentSession.messages[msgIndex] : null
-          const totalMs = finalMetadata?.executionTimeMs || (Date.now() - startTime)
-          const rawHitRatio = finalMetadata?.usage?.cacheHitRatioPercentage ?? finalMetadata?.vllmMetrics?.prefixCacheHitRatio ?? 0
-          const hitRatio = rawHitRatio <= 1 && rawHitRatio > 0 ? rawHitRatio * 100 : rawHitRatio
-
-          if (targetMsg) {
-            targetMsg.cacheStatus = {
-              hit: hitRatio > 50 || (finalMetadata?.usage?.cachedTokens ?? 0) > 0,
-              latency: parseFloat((totalMs / 1000).toFixed(2)),
-              tokens: finalMetadata?.usage?.totalTokens || Math.round((targetMsg.content.length) / 4) + 10,
-              executionTimeMs: totalMs,
-              cacheHitRatioPercentage: hitRatio,
-              usage: finalMetadata?.usage,
-              vllmMetrics: finalMetadata?.vllmMetrics,
+      if (plain) {
+        const response = await sendChatRequest(request, signal)
+        if (!signal.aborted) {
+          message.content = response.response
+          message.traceId = response.traceId ?? undefined
+          session.backendSessionId = response.sessionId ?? session.backendSessionId
+          if (!message.traceId && response.executionTimeMs != null && response.usage?.totalTokens != null
+            && response.usage.cachedTokens != null) {
+            message.cacheStatus = {
+              hit: response.usage.cachedTokens > 0,
+              latency: response.executionTimeMs / 1000,
+              tokens: response.usage.totalTokens,
+              executionTimeMs: response.executionTimeMs,
+              cacheHitRatioPercentage: response.usage.cacheHitRatioPercentage,
+              usage: response.usage,
             }
           }
-
-          cacheStore.refreshBackendMetrics()
-          saveToStorage()
-        },
-        async (streamErr) => {
-          // If streaming failed before any chunks were received, fall back to synchronous sendChatRequest
-          if (!hasStreamed) {
-            try {
-              const res = await sendChatRequest({
-                prompt: userPrompt,
-                model: validModel,
-              })
-
-              isBackendLive.value = true
-              isTyping.value = false
-
-              const msgIndex = currentSession.messages.findIndex(m => m.id === assistantMsgId)
-              const totalMs = res.executionTimeMs || (Date.now() - startTime)
-              const rawHitRatio = res.usage?.cacheHitRatioPercentage ?? res.vllmMetrics?.prefixCacheHitRatio ?? 0
-              const hitRatio = rawHitRatio <= 1 && rawHitRatio > 0 ? rawHitRatio * 100 : rawHitRatio
-
-              const updatedMsg: Message = {
-                id: assistantMsgId,
-                sender: 'assistant',
-                content: res.response,
-                timestamp: new Date().toISOString(),
-                cacheStatus: {
-                  hit: hitRatio > 50 || (res.usage?.cachedTokens ?? 0) > 0,
-                  latency: parseFloat((totalMs / 1000).toFixed(2)),
-                  tokens: res.usage?.totalTokens || Math.round(res.response.length / 4) + 10,
-                  executionTimeMs: totalMs,
-                  cacheHitRatioPercentage: hitRatio,
-                  usage: res.usage,
-                  vllmMetrics: res.vllmMetrics,
-                },
-              }
-
-              if (msgIndex !== -1) {
-                currentSession.messages[msgIndex] = updatedMsg
-              } else {
-                currentSession.messages.push(updatedMsg)
-              }
-
-              cacheStore.refreshBackendMetrics()
-              saveToStorage()
-            } catch (fallbackErr: any) {
-              handleError(fallbackErr)
-            }
-          } else {
-            handleError(streamErr)
-          }
+          message.turnState = 'completed'
+          finishResponse()
         }
-      )
-    } catch (err: any) {
-      handleError(err)
-    }
-
-    function handleError(err: any) {
-      console.warn('Chat API error:', err)
-      isBackendLive.value = false
-      isTyping.value = false
-
-      const msgIndex = currentSession.messages.findIndex(m => m.id === assistantMsgId)
-      const errorMsgText = err?.message || 'Không thể kết nối đến API máy chủ. Vui lòng thử lại.'
-      const errorMsg: Message = {
-        id: assistantMsgId,
-        sender: 'assistant',
-        content: '',
-        isError: true,
-        errorMessage: errorMsgText,
-        timestamp: new Date().toISOString(),
-        cacheStatus: null,
+      } else {
+        await streamChatRequest(request, onEvent, signal)
       }
-
-      if (msgIndex !== -1) {
-        currentSession.messages[msgIndex] = errorMsg
-      }
-      saveToStorage()
-    }
-  }
-
-  async function retryMessage(assistantMsgId: string) {
-    if (!activeSession.value || isTyping.value) return
-    const authStore = useAuthStore()
-    if (!authStore.isLoggedIn) {
-      authStore.isAuthModalOpen = true
-      return
-    }
-
-    const currentSession = activeSession.value
-    const msgIndex = currentSession.messages.findIndex(m => m.id === assistantMsgId)
-    if (msgIndex === -1) return
-
-    // Find preceding user message
-    let userPrompt = ''
-    for (let i = msgIndex - 1; i >= 0; i--) {
-      const prevMsg = currentSession.messages[i]
-      if (prevMsg && prevMsg.sender === 'user') {
-        userPrompt = prevMsg.content
-        break
-      }
-    }
-    if (!userPrompt) return
-
-    const targetMsg = currentSession.messages[msgIndex]
-    if (!targetMsg) return
-
-    isTyping.value = true
-    targetMsg.isError = false
-    targetMsg.errorMessage = undefined
-    targetMsg.content = ''
-    targetMsg.cacheStatus = null
-
-    const startTime = Date.now()
-    try {
-      const validModel = 'Qwen/Qwen2.5-1.5B-Instruct'
-      selectedModelId.value = validModel
-
-      const res = await sendChatRequest({
-        prompt: userPrompt,
-        model: validModel,
-      })
-
       isBackendLive.value = true
-
-      const totalMs = res.executionTimeMs || (Date.now() - startTime)
-      const rawHitRatio = res.usage?.cacheHitRatioPercentage ?? res.vllmMetrics?.prefixCacheHitRatio ?? 0
-      const hitRatio = rawHitRatio <= 1 && rawHitRatio > 0 ? rawHitRatio * 100 : rawHitRatio
-
-      currentSession.messages[msgIndex] = {
-        id: assistantMsgId,
-        sender: 'assistant',
-        content: res.response,
-        timestamp: new Date().toISOString(),
-        isError: false,
-        cacheStatus: {
-          hit: hitRatio > 50 || (res.usage?.cachedTokens ?? 0) > 0,
-          latency: parseFloat((totalMs / 1000).toFixed(2)),
-          tokens: res.usage?.totalTokens || Math.round(res.response.length / 4) + 10,
-          executionTimeMs: totalMs,
-          cacheHitRatioPercentage: hitRatio,
-          usage: res.usage,
-          vllmMetrics: res.vllmMetrics,
-        },
+    } catch (error) {
+      if (!signal.aborted && message.turnState === 'streaming') {
+        if (error instanceof ApiError) {
+          message.traceId ??= error.traceId ?? undefined
+          message.errorMessage = error.status === 503 && !plain
+            ? 'Chế độ theo dõi thực thi hiện không khả dụng.'
+            : error.message
+          message.canSendPlain = error.status === 503 && !plain && !groupId
+          message.turnState = 'failed'
+        } else if (plain) {
+          message.errorMessage = 'Không thể kết nối tới máy chủ.'
+          message.turnState = 'failed'
+        }
       }
-
-      isTyping.value = false
-      cacheStore.refreshBackendMetrics()
-      saveToStorage()
-    } catch (err: any) {
-      console.warn('Retry chat API error:', err)
-      isBackendLive.value = false
-      isTyping.value = false
-
-      currentSession.messages[msgIndex] = {
-        id: assistantMsgId,
-        sender: 'assistant',
-        content: '',
-        isError: true,
-        errorMessage: err?.message || 'Không thể kết nối đến máy chủ. Vui lòng thử lại.',
-        timestamp: new Date().toISOString(),
-        cacheStatus: null,
+    } finally {
+      if (message.turnState === 'streaming') {
+        message.turnState = signal.aborted ? 'stopped' : 'disconnected'
       }
+      releaseComposer()
       saveToStorage()
+    }
+
+    if (token && token === authStore.token && message.traceId && !message.traceSaved) {
+      await loadMessageTrace(message, true).catch(() => {
+        if (message.turnState === 'completed' && !plain) message.persistenceUnconfirmed = true
+      })
     }
   }
 
+  function retryMessage(assistantMsgId: string, plain = false) {
+    const messages = activeSession.value?.messages ?? []
+    const index = messages.findIndex(item => item.id === assistantMsgId)
+    if (index < 0) return
+    const request = messages[index]?.request
+    const prompt = request?.prompt ?? messages.slice(0, index).reverse().find(item => item.sender === 'user')?.content
+    if (prompt) return sendMessage(prompt, plain, request)
+  }
   function executeOfflineSimulation(userPrompt: string, assistantMsgId: string) {
     if (!activeSession.value) return
     const currentSession = activeSession.value
@@ -686,6 +709,7 @@ export const useChatStore = defineStore('chat', () => {
     sessions,
     activeSessionId,
     isTyping,
+    canStop,
     searchFilter,
     recommendations,
     activeSession,
@@ -701,6 +725,9 @@ export const useChatStore = defineStore('chat', () => {
     deleteSession,
     sendMessage,
     retryMessage,
+    stopMessage,
+    loadMessageTrace,
+    startBenchmarkChat,
     clearCurrentSession,
   }
 })

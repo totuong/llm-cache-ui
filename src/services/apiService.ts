@@ -10,15 +10,20 @@ import type {
   LoginRequest,
   AuthData,
 } from '../types/api'
+import type {
+  BenchmarkComparison,
+  BenchmarkGroup,
+  BenchmarkGroupRequest,
+  BenchmarkMode,
+  InferenceTrace,
+  TraceEvent,
+  TracePage,
+} from '../types/observability'
 
 // Base URL configuration (supports VITE_API_BASE_URL or relative '/api/v1' for Vite proxy)
 function getApiBaseUrl(): string {
-  let envUrl = ((import.meta as any).env?.VITE_API_BASE_URL || '').trim()
-  if (!envUrl) return '/api/v1'
-  if (!envUrl.endsWith('/api/v1')) {
-    envUrl = envUrl.replace(/\/+$/, '') + '/api/v1'
-  }
-  return envUrl
+  const envUrl = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '')
+  return envUrl.endsWith('/api/v1') ? envUrl : envUrl + '/api/v1'
 }
 
 const API_BASE_URL = getApiBaseUrl()
@@ -55,6 +60,31 @@ function handle401Unauthorized() {
   if (onUnauthorizedHandler) {
     onUnauthorizedHandler()
   }
+}
+
+export class ApiError extends Error {
+  constructor(public status: number, message: string, public traceId?: string | null) {
+    super(message)
+  }
+}
+
+async function requireSuccess(response: Response, notFound?: string) {
+  if (response.ok) return
+  if (response.status === 401) {
+    handle401Unauthorized()
+    throw new ApiError(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.')
+  }
+  const payload = await response.json().catch(() => null)
+  const message = (response.status === 404 ? notFound : undefined)
+    || payload?.message || payload?.detail || `Máy chủ trả về HTTP ${response.status}.`
+  throw new ApiError(response.status, message, response.headers.get('X-Trace-Id'))
+}
+
+async function readData<T>(response: Response, notFound?: string): Promise<T> {
+  await requireSuccess(response, notFound)
+  const result: ResponseObject<T> = await response.json()
+  if (result.status === 'ERROR') throw new Error(result.message)
+  return result.data
 }
 
 /**
@@ -144,123 +174,113 @@ export async function loginUser(
 /**
  * 3. Call Synchronous Chat API (/api/v1/chat) 🔒
  */
-export async function sendChatRequest(
-  request: ChatRequest
-): Promise<ChatResponse> {
-  // Always sanitize model name to prevent 404 from vLLM on unknown models
-  const modelName = (request.model && request.model.includes('Qwen'))
-    ? request.model
-    : 'Qwen/Qwen2.5-1.5B-Instruct'
+export async function sendChatRequest(request: ChatRequest, signal?: AbortSignal): Promise<ChatResponse> {
+  return readData(await fetch(API_BASE_URL + '/chat', {
+    method: 'POST',
+    headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+    signal,
+  }))
+}
 
-  const res = await fetch(`${API_BASE_URL}/chat`, {
+/** Read execution SSE frames from a single POST. The caller owns cancellation and recovery. */
+export async function streamChatRequest(
+  request: ChatRequest,
+  onEvent: (event: TraceEvent) => void,
+  signal: AbortSignal,
+) {
+  const response = await fetch(API_BASE_URL + '/chat/stream?events=execution', {
     method: 'POST',
     headers: {
       ...getAuthHeaders(),
       'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
     },
-    body: JSON.stringify({
-      prompt: request.prompt,
-      model: modelName,
-    }),
+    body: JSON.stringify(request),
+    signal,
   })
 
-  if (res.status === 401) {
-    handle401Unauthorized()
-    throw new Error('Phiên đăng nhập đã hết hạn hoặc chưa xác thực (HTTP 401). Vui lòng đăng nhập lại.')
+  await requireSuccess(response)
+  if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+    throw new Error('Máy chủ không trả về luồng SSE.')
   }
 
-  if (!res.ok) {
-    let errorMsg = `HTTP ${res.status}: Failed to reach LLM backend`
-    try {
-      const errorData: ResponseObject<null> = await res.json()
-      if (errorData.message) errorMsg = errorData.message
-    } catch { }
-    throw new Error(errorMsg)
-  }
-
-  const result: ResponseObject<ChatResponse> = await res.json()
-  if (result.status === 'ERROR') throw new Error(result.message || 'Error executing chat query')
-  return result.data
-}
-
-/**
- * 4. Call Real-time SSE Streaming Chat API (/api/v1/chat/stream) 🔒
- */
-export async function streamChatRequest(
-  request: ChatRequest,
-  onChunk: (chunkText: string, metadata?: Partial<ChatResponse>) => void,
-  onComplete?: (finalResponse?: ChatResponse) => void,
-  onError?: (err: Error) => void
-) {
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let pending = ''
   try {
-    const modelName = (request.model && request.model.includes('Qwen'))
-      ? request.model
-      : 'Qwen/Qwen2.5-1.5B-Instruct'
-
-    const response = await fetch(`${API_BASE_URL}/chat/stream`, {
-      method: 'POST',
-      headers: {
-        ...getAuthHeaders(),
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream',
-      },
-      body: JSON.stringify({
-        prompt: request.prompt,
-        model: modelName,
-      }),
-    })
-
-    if (response.status === 401) {
-      handle401Unauthorized()
-      throw new Error('Phiên đăng nhập đã hết hạn hoặc chưa xác thực (HTTP 401). Vui lòng đăng nhập.')
-    }
-
-    if (!response.ok || !response.body) {
-      throw new Error(`SSE stream failed with HTTP status: ${response.status}`)
-    }
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder('utf-8')
-    let buffer = ''
-    let lastMetadata: ChatResponse | null = null
-
     while (true) {
       const { value, done } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split('\n')
-      buffer = lines.pop() || ''
-
-      for (const line of lines) {
-        const trimmed = line.trim()
-        if (trimmed.startsWith('data:')) {
-          const jsonStr = trimmed.replace(/^data:/, '').trim()
-          if (!jsonStr) continue
-
-          try {
-            const parsed: ResponseObject<ChatResponse> = JSON.parse(jsonStr)
-            if (parsed.status === 'SUCCESS' && parsed.data) {
-              if (parsed.data.response) {
-                onChunk(parsed.data.response, parsed.data)
-              }
-              if (parsed.data.usage || parsed.data.vllmMetrics || parsed.data.executionTimeMs) {
-                lastMetadata = parsed.data
-              }
-            }
-          } catch (e) {
-            console.warn('Could not parse SSE JSON chunk:', jsonStr)
-          }
-        }
+      pending += done ? decoder.decode() : decoder.decode(value, { stream: true })
+      const frames = pending.split(/\r?\n\r?\n/)
+      pending = frames.pop() ?? ''
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/)
+          .filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).replace(/^ /, ''))
+          .join('\n')
+        if (data) onEvent(JSON.parse(data) as TraceEvent)
       }
+      if (done) break
     }
-
-    if (onComplete) onComplete(lastMetadata || undefined)
-  } catch (error: any) {
-    if (onError) onError(error instanceof Error ? error : new Error(String(error)))
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
   }
 }
 
+export function fetchTrace(traceId: string, signal?: AbortSignal): Promise<InferenceTrace> {
+  return fetch(API_BASE_URL + '/traces/' + encodeURIComponent(traceId), {
+    headers: getAuthHeaders(),
+    signal,
+  }).then(response => readData(response, 'Không tìm thấy thông tin thực thi.'))
+}
+
+export function fetchTracePage(groupId: string, cacheMode: BenchmarkMode, page: number, signal?: AbortSignal, traceStartTime?: string): Promise<TracePage> {
+  const query = new URLSearchParams({ benchmarkGroupId: groupId, cacheMode, page: String(page), size: '20' })
+  const startTimeMs = traceStartTime ? Date.parse(traceStartTime) : NaN
+  if (Number.isFinite(startTimeMs)) {
+    query.set('from', new Date(startTimeMs - 1).toISOString())
+    query.set('to', new Date(startTimeMs + 1).toISOString())
+  }
+  return fetch(API_BASE_URL + '/traces?' + query, { headers: getAuthHeaders(), signal }).then(response => readData(response))
+}
+
+export function createBenchmarkGroup(group: BenchmarkGroupRequest): Promise<BenchmarkGroup> {
+  return fetch(API_BASE_URL + '/benchmark/groups', {
+    method: 'POST',
+    headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify(group),
+  }).then(response => readData(response))
+}
+
+export function fetchBenchmarkGroup(groupId: string, signal?: AbortSignal): Promise<BenchmarkGroup> {
+  return fetch(API_BASE_URL + '/benchmark/groups/' + encodeURIComponent(groupId), {
+    headers: getAuthHeaders(),
+    signal,
+  }).then(response => readData(response, 'Không tìm thấy nhóm benchmark.'))
+}
+
+export function compareBenchmark(groupId: string, withoutTraceId: string, withTraceId: string, signal?: AbortSignal): Promise<BenchmarkComparison> {
+  const query = new URLSearchParams({ groupId, withoutTraceId, withTraceId })
+  return fetch(API_BASE_URL + '/benchmark/comparison?' + query, {
+    headers: getAuthHeaders(),
+    signal,
+  }).then(response => readData(response, 'Không tìm thấy cặp lượt chạy đã lưu trong nhóm.'))
+}
+
+export async function downloadTrace(traceId: string, format: 'JSON' | 'CSV') {
+  const response = await fetch(API_BASE_URL + '/traces/' + encodeURIComponent(traceId) + '/export?format=' + format, {
+    headers: getAuthHeaders(),
+  })
+  await requireSuccess(response, 'Không tìm thấy thông tin thực thi.')
+  const url = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'trace-' + traceId + '.' + format.toLowerCase()
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 /**
  * 5. Fetch Logged-in User's Personal Chat History (/api/v1/chat/history/me) 🔒
  */

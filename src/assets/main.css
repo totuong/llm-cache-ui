@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "primeicons/primeicons.css";
+@import "./observability.css";
 
 /* 1. Define Tailwind Color Tokens from Custom CSS variables */
 @theme {

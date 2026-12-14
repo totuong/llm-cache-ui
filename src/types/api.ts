@@ -1,3 +1,5 @@
+import type { ConfigurationSnapshot } from './observability'
+
 // Standard Response Protocol from Spring Boot Backend
 export interface ResponseObject<T> {
   status: 'SUCCESS' | 'ERROR'
@@ -33,6 +35,9 @@ export interface VllmMetricsDTO {
 
 // Synchronous and Streaming Chat Response Payload
 export interface ChatResponse {
+  traceId?: string | null
+  requestId?: string | null
+  sessionId?: string | null
   response: string
   model?: string
   executionTimeMs?: number
@@ -44,6 +49,9 @@ export interface ChatResponse {
 export interface ChatRequest {
   prompt: string
   model?: string
+  maxTokens?: number
+  sessionId?: string
+  benchmarkGroupId?: string
 }
 
 // Authentication Request & Response DTOs
@@ -69,6 +77,7 @@ export interface AuthData {
 // Chat History Record stored in PostgreSQL
 export interface ChatHistory {
   id: number
+  traceId?: string | null
   userId?: number
   prompt: string
   response: string
@@ -96,6 +105,7 @@ export interface CacheResponseDTO {
 
 // System Health & Engine Connection DTO
 export interface SystemStatusDTO {
+  configurationSnapshot?: ConfigurationSnapshot | null
   applicationName: string
   version: string
   status: 'UP' | 'DOWN' | 'UNKNOWN'

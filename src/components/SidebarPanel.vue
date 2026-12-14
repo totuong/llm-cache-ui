@@ -32,6 +32,7 @@ const emit = defineEmits<{
   (e: 'open-login'): void
   (e: 'open-settings'): void
   (e: 'toggle-cache'): void
+  (e: 'open-chat'): void
 }>()
 
 const chatStore = useChatStore()
@@ -119,7 +120,7 @@ function handleClearAllChats() {
           alt="LLM-HUST Cache Logo"
           class="w-8 h-8 shadow-xs cursor-pointer shrink-0 object-contain hover:scale-105 transition-transform"
           v-tooltip.right="langStore.locale === 'vi' ? 'LLM Cache Engine' : 'LLM Cache Engine'"
-          @click="chatStore.createNewSession()"
+          @click="chatStore.createNewSession(); emit('open-chat')"
         />
         <button
           class="text-tx-s hover:text-tx-p hover:bg-bg-btn-hover p-1.5 w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-colors"
@@ -134,7 +135,7 @@ function handleClearAllChats() {
       <button 
         v-if="!props.collapsed"
         class="w-full bg-bg-inp border border-border-s text-tx-s hover:bg-bg-btn-hover hover:text-tx-p text-xs font-bold py-2.5 rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer shadow-xs"
-        @click="chatStore.createNewSession()"
+        @click="chatStore.createNewSession(); emit('open-chat')"
       >
         <Plus class="w-4 h-4 text-hust-gold" />
         <span>{{ langStore.t('newChat') }}</span>
@@ -144,7 +145,7 @@ function handleClearAllChats() {
         v-else
         class="w-8 h-8 rounded-xl bg-bg-inp border border-border-s text-tx-s hover:bg-bg-btn-hover flex items-center justify-center cursor-pointer transition-all shrink-0"
         v-tooltip.right="langStore.t('newChat')" 
-        @click="chatStore.createNewSession()"
+        @click="chatStore.createNewSession(); emit('open-chat')"
       >
         <Plus class="w-4 h-4 text-hust-gold" />
       </button>
@@ -209,7 +210,7 @@ function handleClearAllChats() {
               ? 'bg-bg-btn-hover text-tx-p font-semibold border-border-s shadow-xs'
               : 'text-tx-s hover:bg-bg-btn-hover/50 hover:text-tx-p'
           ]" 
-          @click="chatStore.selectSession(sess.id)"
+          @click="chatStore.selectSession(sess.id); emit('open-chat')"
         >
           <MessageSquare class="w-4 h-4 mr-2.5 shrink-0 text-tx-s group-hover:text-tx-p" />
 
@@ -271,7 +272,7 @@ function handleClearAllChats() {
               : 'text-tx-s hover:bg-bg-btn-hover/50 hover:text-tx-p'
           ]" 
           v-tooltip.right="sess.title" 
-          @click="chatStore.selectSession(sess.id)"
+          @click="chatStore.selectSession(sess.id); emit('open-chat')"
         >
           <MessageSquare class="w-4 h-4" />
         </button>

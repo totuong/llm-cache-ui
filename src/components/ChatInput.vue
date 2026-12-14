@@ -7,14 +7,17 @@ import {
   Mic,
   MicOff,
   Sparkles,
+  Square,
 } from 'lucide-vue-next'
 
 const props = defineProps<{
   disabled: boolean
+  canStop: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'send', content: string): void
+  (e: 'stop'): void
 }>()
 
 const langStore = useLangStore()
@@ -32,7 +35,7 @@ function adjustHeight() {
 }
 
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     submit()
   }
@@ -66,12 +69,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="p-3 md:p-4 bg-bg-app shrink-0 select-none border-t border-border-p">
+  <div class="observability p-3 md:p-4 bg-bg-app shrink-0 select-none border-t border-border-p">
     <div class="max-w-2xl mx-auto w-full flex flex-col gap-2">
       <!-- Input Container Container Box -->
       <div 
         class="glass-panel border border-border-p rounded-2xl flex flex-col p-2 focus-within:border-border-s focus-within:ring-1 focus-within:ring-border-s transition-all shadow-xs"
-        :class="props.disabled ? 'opacity-60 cursor-not-allowed' : ''"
       >
         <!-- Text Area Input Field -->
         <textarea
@@ -79,6 +81,7 @@ onMounted(() => {
           v-model="textContent"
           rows="1"
           :placeholder="langStore.t('inputPlaceholder')"
+          :aria-label="langStore.t('inputPlaceholder')"
           class="w-full bg-transparent border-0 ring-0 focus:ring-0 focus:outline-none text-tx-p placeholder-tx-m text-xs px-3 py-1.5 resize-none leading-relaxed overflow-y-auto max-h-40 min-h-[36px] text-left"
           :disabled="props.disabled"
           @input="adjustHeight"
@@ -119,6 +122,15 @@ onMounted(() => {
             </span>
             
             <button
+              v-if="props.canStop"
+              class="obs-button"
+              type="button"
+              @click="emit('stop')"
+            >
+              <Square aria-hidden="true" /> Dừng
+            </button>
+            <button
+              v-else
               class="w-8 h-8 rounded-xl flex items-center justify-center transition-all cursor-pointer shadow-xs active:scale-95"
               :class="[
                 textContent.trim() && !props.disabled
@@ -127,6 +139,7 @@ onMounted(() => {
               ]"
               v-tooltip.top="textContent.trim() && !props.disabled ? 'Gửi tin nhắn' : ''"
               :disabled="!textContent.trim() || props.disabled"
+              aria-label="Gửi tin nhắn"
               @click="submit"
             >
               <ArrowUp class="w-4 h-4 font-bold" />
